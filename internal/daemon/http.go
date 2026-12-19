@@ -77,16 +77,29 @@ func (d *Daemon) Handler(token string, shutdown func()) http.Handler {
 	})
 	mux.HandleFunc("POST /v1/tunnels/{id}", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			LocalIP   *string `json:"localIp"`
-			LocalPort *int    `json:"localPort"`
-			Paused    *bool   `json:"paused"`
+			LocalScheme        *string `json:"localScheme"`
+			LocalIP            *string `json:"localIp"`
+			LocalPort          *int    `json:"localPort"`
+			LocalHTTPSPort     *int    `json:"localHttpsPort"`
+			LocalPath          *string `json:"localPath"`
+			LocalTLSSkipVerify *bool   `json:"localTlsSkipVerify"`
+			Paused             *bool   `json:"paused"`
 		}
 		if !decode(w, r, &body) {
 			return
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 		defer cancel()
-		err := d.Update(ctx, tunnelproto.TunnelUpdate{TunnelID: r.PathValue("id"), LocalIP: body.LocalIP, LocalPort: body.LocalPort, PausedByClient: body.Paused})
+		err := d.Update(ctx, tunnelproto.TunnelUpdate{
+			TunnelID:           r.PathValue("id"),
+			LocalScheme:        body.LocalScheme,
+			LocalIP:            body.LocalIP,
+			LocalPort:          body.LocalPort,
+			LocalHTTPSPort:     body.LocalHTTPSPort,
+			LocalPath:          body.LocalPath,
+			LocalTLSSkipVerify: body.LocalTLSSkipVerify,
+			PausedByClient:     body.Paused,
+		})
 		if err != nil {
 			failErr(w, err)
 			return
@@ -200,11 +213,14 @@ func failErr(w http.ResponseWriter, err error) {
 		fail(w, 400, se.Code, msg)
 	case errors.As(err, &re):
 		msgs := map[string]string{
-			"field_not_allowed":  "管理员没有允许修改此项",
-			"local_not_loopback": "该隧道只允许本机回环地址",
-			"invalid_local_ip":   "本地地址不正确",
-			"invalid_port":       "端口不正确",
-			"unsupported":        "服务器不支持此操作",
+			"field_not_allowed":        "管理员没有允许修改此项",
+			"local_not_loopback":       "该隧道只允许本机回环地址",
+			"invalid_local_ip":         "本地地址不正确",
+			"invalid_port":             "端口不正确",
+			"invalid_local_scheme":     "上游协议不正确",
+			"invalid_local_path":       "子路径格式不正确",
+			"invalid_local_https_port": "HTTPS 端口仅在协议透传模式下可用",
+			"unsupported":              "服务器不支持此操作",
 		}
 		msg := msgs[re.Code]
 		if msg == "" {

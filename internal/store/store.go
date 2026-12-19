@@ -63,6 +63,9 @@ var migrations = []string{
 		key   TEXT PRIMARY KEY,
 		value TEXT NOT NULL
 	);`,
+	`ALTER TABLE tunnel_confirmations ADD COLUMN local_scheme     TEXT    NOT NULL DEFAULT '';
+	ALTER TABLE tunnel_confirmations ADD COLUMN local_https_port INTEGER NOT NULL DEFAULT 0;
+	ALTER TABLE tunnel_confirmations ADD COLUMN local_path       TEXT    NOT NULL DEFAULT '';`,
 }
 
 // kv keys.
@@ -303,27 +306,41 @@ func (s *Store) SetDirect(d *Direct) error {
 
 // Confirmation records that the device owner agreed to a tunnel's local target.
 type Confirmation struct {
-	TunnelID    string
-	Type        string
-	LocalIP     string
-	LocalPort   int
-	ConfirmedAt time.Time
+	TunnelID       string
+	Type           string
+	LocalScheme    string
+	LocalIP        string
+	LocalPort      int
+	LocalHTTPSPort int
+	LocalPath      string
+	ConfirmedAt    time.Time
 }
 
 // ConfirmationFor is the confirmation of t's current target.
 func ConfirmationFor(t *tunnelproto.Tunnel) Confirmation {
-	return Confirmation{TunnelID: t.ID, Type: t.Type, LocalIP: t.LocalIP, LocalPort: t.LocalPort}
+	return Confirmation{
+		TunnelID: t.ID, Type: t.Type,
+		LocalScheme: t.EffectiveLocalScheme(), LocalIP: t.LocalIP, LocalPort: t.LocalPort,
+		LocalHTTPSPort: t.LocalHTTPSPort, LocalPath: t.LocalPath,
+	}
 }
 
 // Covers reports whether c confirms t as it is now: a changed type or local target needs a new
 // confirmation.
 func (c Confirmation) Covers(t *tunnelproto.Tunnel) bool {
-	return c.TunnelID == t.ID && c.Type == t.Type && c.LocalIP == t.LocalIP && c.LocalPort == t.LocalPort
+	cScheme := c.LocalScheme
+	if c.Type == tunnelproto.TunnelHTTPS && cScheme == "" {
+		cScheme = tunnelproto.SchemeHTTP
+	}
+	return c.TunnelID == t.ID && c.Type == t.Type &&
+		cScheme == t.EffectiveLocalScheme() &&
+		c.LocalIP == t.LocalIP && c.LocalPort == t.LocalPort &&
+		c.LocalHTTPSPort == t.LocalHTTPSPort && c.LocalPath == t.LocalPath
 }
 
 // Confirmations returns all confirmations by tunnel id.
 func (s *Store) Confirmations() (map[string]Confirmation, error) {
-	rows, err := s.db.Query(`SELECT tunnel_id, type, local_ip, local_port, confirmed_at FROM tunnel_confirmations`)
+	rows, err := s.db.Query(`SELECT tunnel_id, type, local_scheme, local_ip, local_port, local_https_port, local_path, confirmed_at FROM tunnel_confirmations`)
 	if err != nil {
 		return nil, err
 	}
@@ -332,7 +349,7 @@ func (s *Store) Confirmations() (map[string]Confirmation, error) {
 	for rows.Next() {
 		var c Confirmation
 		var at int64
-		if err := rows.Scan(&c.TunnelID, &c.Type, &c.LocalIP, &c.LocalPort, &at); err != nil {
+		if err := rows.Scan(&c.TunnelID, &c.Type, &c.LocalScheme, &c.LocalIP, &c.LocalPort, &c.LocalHTTPSPort, &c.LocalPath, &at); err != nil {
 			return nil, err
 		}
 		c.ConfirmedAt = time.UnixMilli(at)
@@ -346,8 +363,8 @@ func (s *Store) Confirm(c Confirmation) error {
 	if c.ConfirmedAt.IsZero() {
 		c.ConfirmedAt = time.Now()
 	}
-	_, err := s.db.Exec(`INSERT OR REPLACE INTO tunnel_confirmations (tunnel_id, type, local_ip, local_port, confirmed_at) VALUES (?, ?, ?, ?, ?)`,
-		c.TunnelID, c.Type, c.LocalIP, c.LocalPort, c.ConfirmedAt.UnixMilli())
+	_, err := s.db.Exec(`INSERT OR REPLACE INTO tunnel_confirmations (tunnel_id, type, local_scheme, local_ip, local_port, local_https_port, local_path, confirmed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		c.TunnelID, c.Type, c.LocalScheme, c.LocalIP, c.LocalPort, c.LocalHTTPSPort, c.LocalPath, c.ConfirmedAt.UnixMilli())
 	return err
 }
 
@@ -380,8 +397,8 @@ func (s *Store) ApplyConfig(cfg *tunnelproto.Config) error {
 		t := &cfg.Tunnels[i]
 		keep[t.ID] = true
 		if trust != "" {
-			if _, err := tx.Exec(`INSERT OR REPLACE INTO tunnel_confirmations (tunnel_id, type, local_ip, local_port, confirmed_at) VALUES (?, ?, ?, ?, ?)`,
-				t.ID, t.Type, t.LocalIP, t.LocalPort, now); err != nil {
+			if _, err := tx.Exec(`INSERT OR REPLACE INTO tunnel_confirmations (tunnel_id, type, local_scheme, local_ip, local_port, local_https_port, local_path, confirmed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+				t.ID, t.Type, t.EffectiveLocalScheme(), t.LocalIP, t.LocalPort, t.LocalHTTPSPort, t.LocalPath, now); err != nil {
 				return err
 			}
 		}

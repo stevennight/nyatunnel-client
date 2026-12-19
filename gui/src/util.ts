@@ -25,6 +25,24 @@ export function typeLabel(type: string): string {
   return type.toUpperCase();
 }
 
+export function formatLocalTarget(t: Pick<Tunnel, "type" | "localScheme" | "localIp" | "localPort" | "localHttpsPort" | "localPath">): string {
+  const host = t.localIp.includes(":") && !t.localIp.startsWith("[") ? `[${t.localIp}]` : t.localIp;
+  if (t.type !== "https") {
+    return `${host}:${t.localPort}`;
+  }
+  const scheme = t.localScheme || "http";
+  const path = t.localPath || "";
+  if (scheme === "auto") {
+    const hp = t.localPort || 80;
+    const sp = t.localHttpsPort || 443;
+    if (hp === 80 && sp === 443) return `http(s)://${host}${path}`;
+    return `http(s)://${host}:${hp}/${sp}${path}`;
+  }
+  const port = t.localPort || (scheme === "https" ? 443 : 80);
+  const isDefault = (scheme === "http" && port === 80) || (scheme === "https" && port === 443);
+  return `${scheme}://${host}${isDefault ? "" : `:${port}`}${path}`;
+}
+
 /** Whether the public address is something a browser can open. */
 export function isOpenable(url: string): boolean {
   return /^https?:\/\//i.test(url);

@@ -610,22 +610,50 @@ func (a *Agent) acceptStreams(mux *tunnelproto.Session) {
 	}
 }
 
-// localAllowed re-checks the target on the device: an IP address (or "localhost", never another
-// host name that DNS could point anywhere), not unspecified or multicast, and loopback when the
-// permissions say so. The server enforces the same, but the device does not rely on it.
+// localAllowed re-checks the target on the device: an IP address or "localhost" (or a valid host
+// name for Web tunnels when LoopbackOnly is false), not unspecified or multicast, and loopback
+// when the permissions say so. The server enforces the same, but the device does not rely on it.
 func localAllowed(t *tunnelproto.Tunnel) bool {
-	if t.LocalIP == "localhost" {
+	if strings.EqualFold(t.LocalIP, "localhost") {
 		return true
 	}
-	ip, err := netip.ParseAddr(t.LocalIP)
-	if err != nil || ip.Zone() != "" {
+	if ip, err := netip.ParseAddr(t.LocalIP); err == nil {
+		if ip.Zone() != "" {
+			return false
+		}
+		ip = ip.Unmap()
+		if ip.IsUnspecified() || ip.IsMulticast() {
+			return false
+		}
+		return !t.Permissions.LoopbackOnly || ip.IsLoopback()
+	}
+	if t.Type != tunnelproto.TunnelHTTPS || t.Permissions.LoopbackOnly {
 		return false
 	}
-	ip = ip.Unmap()
-	if ip.IsUnspecified() || ip.IsMulticast() {
+	return isValidHostName(t.LocalIP)
+}
+
+func isValidHostName(s string) bool {
+	s = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(s), "."))
+	if s == "" || len(s) > 253 {
 		return false
 	}
-	return !t.Permissions.LoopbackOnly || ip.IsLoopback()
+	allDigits := true
+	for _, label := range strings.Split(s, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+				return false
+			}
+			if c < '0' || c > '9' {
+				allDigits = false
+			}
+		}
+	}
+	return !allDigits
 }
 
 // confirmed reports whether the owner confirmed t as it is now.
@@ -659,7 +687,7 @@ func (a *Agent) serveStream(s *yamux.Stream) {
 		tunnelproto.WriteStreamReply(s, tunnelproto.ReplyForbidden)
 		return
 	}
-	addr := net.JoinHostPort(t.LocalIP, strconv.Itoa(t.LocalPort))
+	addr := net.JoinHostPort(t.LocalIP, strconv.Itoa(t.DialPort(h.TLS)))
 	network := "tcp"
 	if h.Proto == "udp" {
 		network = "udp"
@@ -797,13 +825,23 @@ func (a *Agent) Update(ctx context.Context, u tunnelproto.TunnelUpdate) error {
 	if err := a.call(ctx, tunnelproto.TypeTunnelUpdate, u); err != nil {
 		return err
 	}
-	if known && (u.LocalIP != nil || u.LocalPort != nil) && a.store != nil {
+	localChanged := u.LocalScheme != nil || u.LocalIP != nil || u.LocalPort != nil || u.LocalHTTPSPort != nil || u.LocalPath != nil || u.LocalTLSSkipVerify != nil
+	if known && localChanged && a.store != nil {
 		c := store.ConfirmationFor(&t)
+		if u.LocalScheme != nil {
+			c.LocalScheme = *u.LocalScheme
+		}
 		if u.LocalIP != nil {
 			c.LocalIP = *u.LocalIP
 		}
 		if u.LocalPort != nil {
 			c.LocalPort = *u.LocalPort
+		}
+		if u.LocalHTTPSPort != nil {
+			c.LocalHTTPSPort = *u.LocalHTTPSPort
+		}
+		if u.LocalPath != nil {
+			c.LocalPath = *u.LocalPath
 		}
 		if err := a.confirm(c); err != nil {
 			a.log.Warn("cannot confirm the new local target", "tunnel", t.ID, "err", err)

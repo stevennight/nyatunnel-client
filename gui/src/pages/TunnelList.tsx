@@ -2,7 +2,7 @@ import { useState } from "react";
 import { api, type CoreState, type Tunnel } from "../api";
 import { ConfirmDialog, copyText, Switch, useNotify } from "../components/ui";
 import { openExternal } from "../open";
-import { errorMessage, expiryLabel, isOpenable, tunnelStatus, typeLabel } from "../util";
+import { errorMessage, expiryLabel, formatLocalTarget, isLoopback, isOpenable, tunnelStatus, typeLabel } from "../util";
 
 export function lockText(t: Tunnel): string {
   const { toggle, editLocal } = t.permissions;
@@ -57,7 +57,7 @@ export function ConfirmTunnelButton(props: { tunnel: Tunnel; onChanged: () => vo
   const notify = useNotify();
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
-  const target = `${t.localIp}:${t.localPort}`;
+  const target = formatLocalTarget(t);
 
   async function confirm() {
     setBusy(true);
@@ -86,6 +86,7 @@ export function ConfirmTunnelButton(props: { tunnel: Tunnel; onChanged: () => vo
           </div>
           <div className="warnbox">
             确认后，能访问上面公网入口的人（受访问策略限制）就能连到本机可以访问的 <b className="mono">{target}</b>。
+            {!isLoopback(t.localIp) && <> <b>注意：该目标不是本机回环地址（可能是局域网其他设备或外部域名）。</b></>}
             只确认你认识、并且确实要公开的服务。管理员以后修改类型或本地目标时，需要你重新确认。
           </div>
         </ConfirmDialog>
@@ -119,7 +120,7 @@ function TunnelCard(props: {
           {!props.confirmed && <span className="tag warn">待确认</span>}
         </div>
         <div className="addr">
-          <b className="mono">{t.publicUrl}</b> → <span className="mono">{t.localIp}:{t.localPort}</span>
+          <b className="mono">{t.publicUrl}</b> → <span className="mono">{formatLocalTarget(t)}</span>
           {t.permissions.editLocal && <span title="可修改本地目标"> ✎</span>}
         </div>
         {!props.confirmed && (

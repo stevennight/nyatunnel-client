@@ -1,9 +1,9 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { api, type LogLine, type Tunnel } from "../api";
+import { api, type LocalScheme, type LogLine, type Tunnel } from "../api";
 import { ConfirmDialog, copyText, useNotify } from "../components/ui";
 import { LogView } from "../components/LogView";
 import { openExternal } from "../open";
-import { errorMessage, expiryLabel, formatTime, isLoopback, isOpenable, isValidPort, tunnelStatus, typeLabel } from "../util";
+import { errorMessage, expiryLabel, formatLocalTarget, formatTime, isLoopback, isOpenable, isValidPort, tunnelStatus, typeLabel } from "../util";
 import { ConfirmTunnelButton, lockText, PauseSwitch } from "./TunnelList";
 
 /** Withdraws the confirmation: the device stops serving the tunnel until it is confirmed again. */
@@ -41,27 +41,56 @@ function RevokeConfirmation(props: { tunnel: Tunnel; onChanged: () => void }) {
 
 function LocalTargetForm(props: { tunnel: Tunnel; onChanged: () => void }) {
   const t = props.tunnel;
+  const isWeb = t.type === "https";
   const notify = useNotify();
+  const origScheme = (t.localScheme || "http") as LocalScheme;
+  const origHttpsPort = t.localHttpsPort && t.localHttpsPort > 0 ? String(t.localHttpsPort) : "";
+  const origPath = t.localPath || "";
+  const origSkip = Boolean(t.localTlsSkipVerify);
+
+  const [scheme, setScheme] = useState<LocalScheme>(origScheme);
   const [ip, setIp] = useState(t.localIp);
   const [port, setPort] = useState(String(t.localPort));
+  const [httpsPort, setHttpsPort] = useState(origHttpsPort);
+  const [path, setPath] = useState(origPath);
+  const [skipVerify, setSkipVerify] = useState(origSkip);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
   // Follow server-side changes while the form is untouched.
   useEffect(() => {
+    setScheme((t.localScheme || "http") as LocalScheme);
     setIp(t.localIp);
     setPort(String(t.localPort));
-  }, [t.localIp, t.localPort]);
+    setHttpsPort(t.localHttpsPort && t.localHttpsPort > 0 ? String(t.localHttpsPort) : "");
+    setPath(t.localPath || "");
+    setSkipVerify(Boolean(t.localTlsSkipVerify));
+  }, [t.localScheme, t.localIp, t.localPort, t.localHttpsPort, t.localPath, t.localTlsSkipVerify]);
 
-  const portNum = Number(port);
+  const portNum = port.trim() ? Number(port) : (isWeb ? (scheme === "https" ? 443 : 80) : NaN);
+  const httpsPortNum = httpsPort.trim() ? Number(httpsPort) : 443;
   const ipTrim = ip.trim();
+  const pathTrim = path.trim();
   const ipError = !ipTrim
     ? "请填写本地地址"
     : t.permissions.loopbackOnly && !isLoopback(ipTrim)
       ? "该隧道只允许本机回环地址"
       : "";
-  const portError = isValidPort(portNum) ? "" : "端口应为 1–65535";
-  const dirty = ipTrim !== t.localIp || portNum !== t.localPort;
+  const portError = (!isWeb || port.trim()) && !isValidPort(Number(port))
+    ? "端口应为 1–65535"
+    : isWeb && scheme === "auto" && httpsPort.trim() && !isValidPort(Number(httpsPort))
+      ? "HTTPS 端口应为 1–65535"
+      : isWeb && pathTrim && !pathTrim.startsWith("/")
+        ? "子路径必须以 / 开头"
+        : "";
+  const dirty =
+    ipTrim !== t.localIp ||
+    portNum !== t.localPort ||
+    (isWeb &&
+      (scheme !== origScheme ||
+        (scheme === "auto" && httpsPortNum !== (t.localHttpsPort || 443)) ||
+        pathTrim !== origPath ||
+        skipVerify !== origSkip));
 
   async function save(e: FormEvent) {
     e.preventDefault();
@@ -69,9 +98,15 @@ function LocalTargetForm(props: { tunnel: Tunnel; onChanged: () => void }) {
     setBusy(true);
     setError("");
     try {
-      const change: { localIp?: string; localPort?: number } = {};
+      const change: Parameters<typeof api.updateTunnel>[1] = {};
       if (ipTrim !== t.localIp) change.localIp = ipTrim;
       if (portNum !== t.localPort) change.localPort = portNum;
+      if (isWeb) {
+        if (scheme !== origScheme) change.localScheme = scheme;
+        if (scheme === "auto" && httpsPortNum !== (t.localHttpsPort || 443)) change.localHttpsPort = httpsPortNum;
+        if (pathTrim !== origPath) change.localPath = pathTrim;
+        if (skipVerify !== origSkip) change.localTlsSkipVerify = skipVerify;
+      }
       await api.updateTunnel(t.id, change);
       notify("本地目标已更新", "ok");
       props.onChanged();
@@ -85,7 +120,16 @@ function LocalTargetForm(props: { tunnel: Tunnel; onChanged: () => void }) {
   return (
     <form className="card form" onSubmit={save} data-testid="local-edit">
       <div className="k" style={{ marginBottom: 6 }}>本地目标</div>
-      <div className="inline">
+      {isWeb && (
+        <div className="inline" style={{ marginBottom: 8 }}>
+          <select className="inp" aria-label="上游协议" value={scheme} onChange={(e) => setScheme(e.target.value as LocalScheme)}>
+            <option value="http">HTTP</option>
+            <option value="https">HTTPS</option>
+            <option value="auto">协议透传</option>
+          </select>
+        </div>
+      )}
+      <div className="inline" style={{ flexWrap: "wrap" }}>
         <input
           className="inp mono"
           aria-label="本地地址"
@@ -93,17 +137,52 @@ function LocalTargetForm(props: { tunnel: Tunnel; onChanged: () => void }) {
           aria-invalid={Boolean(ipError)}
           onChange={(e) => setIp(e.target.value)}
         />
-        <span>:</span>
+        <span>{isWeb && scheme === "auto" ? "HTTP:" : ":"}</span>
         <input
           className="inp mono"
           aria-label="本地端口"
           inputMode="numeric"
           value={port}
+          placeholder={isWeb ? (scheme === "https" ? "443" : "80") : ""}
           aria-invalid={Boolean(portError)}
           onChange={(e) => setPort(e.target.value.replace(/[^\d]/g, ""))}
-          style={{ width: 90 }}
+          style={{ width: 84 }}
         />
+        {isWeb && scheme === "auto" && (
+          <>
+            <span>HTTPS:</span>
+            <input
+              className="inp mono"
+              aria-label="HTTPS 端口"
+              inputMode="numeric"
+              value={httpsPort}
+              placeholder="443"
+              onChange={(e) => setHttpsPort(e.target.value.replace(/[^\d]/g, ""))}
+              style={{ width: 84 }}
+            />
+          </>
+        )}
       </div>
+      {isWeb && (
+        <>
+          <div style={{ marginTop: 8 }}>
+            <input
+              className="inp mono"
+              aria-label="子路径"
+              value={path}
+              placeholder="子路径（可选，如 /subpath）"
+              onChange={(e) => setPath(e.target.value)}
+              style={{ width: "100%" }}
+            />
+          </div>
+          {(scheme === "https" || scheme === "auto") && (
+            <label className="inline" style={{ marginTop: 8, fontSize: 12 }}>
+              <input type="checkbox" checked={skipVerify} onChange={(e) => setSkipVerify(e.target.checked)} />
+              跳过上游 TLS 证书校验
+            </label>
+          )}
+        </>
+      )}
       {t.permissions.loopbackOnly && (
         <div className="hint" style={{ marginTop: 6 }}>该隧道只允许本机回环地址（127.0.0.1、::1、localhost）。</div>
       )}
@@ -114,7 +193,18 @@ function LocalTargetForm(props: { tunnel: Tunnel; onChanged: () => void }) {
           {busy ? "正在保存…" : "保存"}
         </button>
         {dirty && (
-          <button type="button" className="btn sm" onClick={() => { setIp(t.localIp); setPort(String(t.localPort)); }}>
+          <button
+            type="button"
+            className="btn sm"
+            onClick={() => {
+              setScheme(origScheme);
+              setIp(t.localIp);
+              setPort(String(t.localPort));
+              setHttpsPort(origHttpsPort);
+              setPath(origPath);
+              setSkipVerify(origSkip);
+            }}
+          >
             还原
           </button>
         )}
@@ -155,7 +245,7 @@ export function TunnelDetail(props: {
         <div className="warnbox" data-testid="confirm-box">
           <div style={{ marginBottom: 8 }}>
             这个隧道还没有在本机确认，确认前不会接通。确认后，经公网入口 <b className="mono">{t.publicUrl}</b> 可以访问本机能连到的{" "}
-            <b className="mono">{t.localIp}:{t.localPort}</b>。
+            <b className="mono">{formatLocalTarget(t)}</b>。
           </div>
           <ConfirmTunnelButton tunnel={t} onChanged={props.onChanged} />
         </div>
@@ -183,7 +273,7 @@ export function TunnelDetail(props: {
         ) : (
           <div className="card" data-testid="local-readonly">
             <div className="k" style={{ marginBottom: 6 }}>本地目标（只读）</div>
-            <div className="mono selectable"><b>{t.localIp}:{t.localPort}</b></div>
+            <div className="mono selectable"><b>{formatLocalTarget(t)}</b></div>
             <div className="hint" style={{ marginTop: 8 }}>管理员没有允许本机修改本地目标。</div>
           </div>
         )}

@@ -14,14 +14,19 @@ export interface Display {
 }
 
 export type TunnelType = "https" | "tcp" | "udp" | "tcpudp";
+export type LocalScheme = "http" | "https" | "auto";
 
 export interface Tunnel {
   id: string;
   name: string;
   type: TunnelType | string;
   publicUrl: string;
+  localScheme?: LocalScheme | string;
   localIp: string;
   localPort: number;
+  localHttpsPort?: number;
+  localPath?: string;
+  localTlsSkipVerify?: boolean;
   enabled: boolean;
   pausedByClient: boolean;
   expiresAt?: string | null;
@@ -93,8 +98,11 @@ export interface EnrollPreview {
 export interface TunnelRequestBody {
   type: string;
   subdomain: string;
+  localScheme?: LocalScheme;
   localIp: string;
   localPort: number;
+  localHttpsPort?: number;
+  localPath?: string;
   duration: "24h" | "7d" | "30d" | "";
   reason: string;
 }
@@ -165,8 +173,18 @@ export const api = {
   enroll: (server: string, code: string, name: string) =>
     core<CoreState>("POST", "/v1/enroll", { server, code, name }),
   logout: () => core<CoreState>("POST", "/v1/logout"),
-  updateTunnel: (id: string, change: { localIp?: string; localPort?: number; paused?: boolean }) =>
-    core<{ ok: boolean }>("POST", `/v1/tunnels/${encodeURIComponent(id)}`, change),
+  updateTunnel: (
+    id: string,
+    change: {
+      localScheme?: LocalScheme;
+      localIp?: string;
+      localPort?: number;
+      localHttpsPort?: number;
+      localPath?: string;
+      localTlsSkipVerify?: boolean;
+      paused?: boolean;
+    },
+  ) => core<{ ok: boolean }>("POST", `/v1/tunnels/${encodeURIComponent(id)}`, change),
   confirmTunnel: (id: string) => core<CoreState>("POST", `/v1/tunnels/${encodeURIComponent(id)}/confirm`),
   unconfirmTunnel: (id: string) => core<CoreState>("POST", `/v1/tunnels/${encodeURIComponent(id)}/unconfirm`),
   request: (body: TunnelRequestBody) => core<{ ok: boolean }>("POST", "/v1/requests", body),

@@ -378,18 +378,57 @@ func printTunnels(stdout io.Writer, st *store.Store, cfg *tunnelproto.Config) {
 		switch {
 		case ok && c.Covers(t):
 		case ok:
-			state = "待确认（管理员已修改，原确认为 " + net.JoinHostPort(c.LocalIP, strconv.Itoa(c.LocalPort)) + "）"
+			state = "待确认（管理员已修改，原确认为 " + formatTargetParts(c.Type, c.LocalScheme, c.LocalIP, c.LocalPort, c.LocalHTTPSPort, c.LocalPath) + "）"
 			pending++
 		default:
 			state = "待确认"
 			pending++
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", t.Name, t.ID, t.Type, net.JoinHostPort(t.LocalIP, strconv.Itoa(t.LocalPort)), t.PublicURL, state)
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", t.Name, t.ID, t.Type, formatTunnelTarget(t), t.PublicURL, state)
 	}
 	tw.Flush()
 	if pending > 0 {
 		fmt.Fprintln(stdout, "\n待确认的隧道不会接通。核对本地目标后运行 `nyatunnel tunnels confirm <ID 或名称>`。")
 	}
+}
+
+func formatTunnelTarget(t *tunnelproto.Tunnel) string {
+	return formatTargetParts(t.Type, t.EffectiveLocalScheme(), t.LocalIP, t.LocalPort, t.LocalHTTPSPort, t.LocalPath)
+}
+
+func formatTargetParts(typ, scheme, host string, port, httpsPort int, path string) string {
+	if typ != tunnelproto.TunnelHTTPS {
+		return net.JoinHostPort(host, strconv.Itoa(port))
+	}
+	if scheme == "" {
+		scheme = tunnelproto.SchemeHTTP
+	}
+	if scheme == tunnelproto.SchemeAuto {
+		hp := port
+		if hp == 0 {
+			hp = 80
+		}
+		sp := httpsPort
+		if sp == 0 {
+			sp = 443
+		}
+		if hp == 80 && sp == 443 {
+			return "http(s)://" + host + path
+		}
+		return fmt.Sprintf("http(s)://%s:%d/%d%s", host, hp, sp, path)
+	}
+	p := port
+	if p == 0 {
+		if scheme == tunnelproto.SchemeHTTPS {
+			p = 443
+		} else {
+			p = 80
+		}
+	}
+	if (scheme == tunnelproto.SchemeHTTP && p == 80) || (scheme == tunnelproto.SchemeHTTPS && p == 443) {
+		return scheme + "://" + host + path
+	}
+	return scheme + "://" + net.JoinHostPort(host, strconv.Itoa(p)) + path
 }
 
 // cmdTunnels lists the tunnels, or confirms / revokes one of them (协议.md §4.6).
@@ -480,7 +519,7 @@ func cmdTunnels(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	target := net.JoinHostPort(t.LocalIP, strconv.Itoa(t.LocalPort))
+	target := formatTunnelTarget(t)
 	if action == "revoke" {
 		if err := st.Unconfirm(t.ID); err != nil {
 			fmt.Fprintln(stderr, err)
