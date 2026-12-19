@@ -20,10 +20,12 @@ import (
 // version in the tray; on any failure the previous files are restored and the old version
 // started instead.
 func (u GUIUpdate) Run(ctx context.Context, log *slog.Logger) Result {
+	statusPath := filepath.Join(UpdateDir(), "update-status.json")
 	// Only ever touch a real installation: the updater kills and backs up everything in AppDir.
 	for _, f := range []string{"uninstall.exe", "nyatunnel.exe", u.App} {
 		if st, err := os.Stat(filepath.Join(u.AppDir, f)); err != nil || st.IsDir() || u.App == "" {
 			res := Result{From: u.From, To: u.To, Error: "不是安装版的 NyaTunnel 目录，未做任何改动：" + u.AppDir, At: time.Now()}
+			_ = WriteStatus(statusPath, ProgressStatus{From: strings.TrimPrefix(u.From, "v"), To: strings.TrimPrefix(u.To, "v"), Progress: 100, Step: res.Error, Done: true, OK: false})
 			log.Error("refusing to update", "dir", u.AppDir, "missing", f)
 			waitPID(u.WaitPID, 30*time.Second)
 			_ = spawnDetached(filepath.Join(u.AppDir, u.App), "--autostart")
@@ -33,7 +35,7 @@ func (u GUIUpdate) Run(ctx context.Context, log *slog.Logger) Result {
 	}
 	backup := filepath.Join(UpdateDir(), "backup")
 	j := &Job{
-		From: u.From, To: u.To, StateDir: u.StateDir, Log: log, HealthTimeout: u.HealthTimeout,
+		From: u.From, To: u.To, StateDir: u.StateDir, LockPath: filepath.Join(UpdateDir(), "updating.lock"), StatusPath: statusPath, Log: log, HealthTimeout: u.HealthTimeout,
 		Stop: func() error {
 			if !waitPID(u.WaitPID, 30*time.Second) {
 				log.Warn("the app did not exit in time; stopping it")
@@ -50,6 +52,10 @@ func (u GUIUpdate) Run(ctx context.Context, log *slog.Logger) Result {
 			return copyTree(u.AppDir, backup)
 		},
 		Install: func() error {
+			// Stop any old instance the user may have reopened while Backup was running.
+			if n := killUnder(u.AppDir); n > 0 {
+				log.Info("stopped processes reopened before install", "count", n)
+			}
 			ictx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 			defer cancel()
 			// /S silent, /UPDATE keeps shortcuts and settings, /D= the current location (last, unquoted).

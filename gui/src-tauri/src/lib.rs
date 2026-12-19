@@ -101,16 +101,38 @@ fn autostart_set(app: AppHandle, enabled: bool) -> Result<bool, String> {
 /// Linux AppImage: the file is swapped and the new version started. Otherwise (deb, or macOS when
 /// running outside a writable `.app`) the package is opened for the user. Returns the installer kind.
 #[tauri::command]
-async fn install_update(app: AppHandle, core: State<'_, Arc<Core>>) -> Result<String, CoreError> {
+async fn install_update(
+    app: AppHandle,
+    core: State<'_, Arc<Core>>,
+    target_version: Option<String>,
+) -> Result<String, CoreError> {
+    let from = app.package_info().version.to_string();
+    let initial_to = target_version.unwrap_or_default();
+    update::launch_hud(&from, &initial_to);
+
     let app_image = std::env::var_os("APPIMAGE").is_some();
-    let info = core
+    let info = match core
         .request_timeout(
             "POST",
             "/v1/update/download",
             Some(serde_json::json!({ "appImage": app_image })),
             Duration::from_secs(15 * 60),
         )
-        .await?;
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            update::write_status(
+                &from,
+                &initial_to,
+                100,
+                format!("下载失败：{}", e.message),
+                true,
+                false,
+            );
+            return Err(e);
+        }
+    };
     let kind = info
         .get("kind")
         .and_then(Value::as_str)
@@ -120,17 +142,23 @@ async fn install_update(app: AppHandle, core: State<'_, Arc<Core>>) -> Result<St
     let to = info
         .get("version")
         .and_then(Value::as_str)
-        .unwrap_or_default()
+        .unwrap_or(&initial_to)
         .to_string();
-    let from = app.package_info().version.to_string();
-    let installer =
-        update::validate(path, &kind).map_err(|e| CoreError::new("update_invalid", e))?;
+    let installer = match update::validate(path, &kind) {
+        Ok(p) => p,
+        Err(e) => {
+            update::write_status(&from, &to, 100, format!("安装包校验失败：{e}"), true, false);
+            return Err(CoreError::new("update_invalid", e));
+        }
+    };
+    update::write_status(&from, &to, 10, "下载完成，正在准备安装…", false, true);
     match kind.as_str() {
         "nsis" => {
             // The updater waits for this process to exit, so it is started before the core stops:
             // if it cannot start, nothing has been interrupted.
             if let Err(e) = update::launch_updater(&installer, &from, &to) {
                 sidecar::log::warn(&e);
+                update::write_status(&from, &to, 100, e.clone(), true, false);
                 return Err(CoreError::new("update_failed", e));
             }
             let supervisor = core.inner().clone();
@@ -146,30 +174,40 @@ async fn install_update(app: AppHandle, core: State<'_, Arc<Core>>) -> Result<St
             }
             Ok(false) => {
                 use tauri_plugin_opener::OpenerExt;
-                app.opener()
-                    .open_path(installer.to_string_lossy(), None::<&str>)
-                    .map_err(|e| CoreError::new("update_failed", format!("无法打开安装包：{e}")))?;
+                if let Err(e) = app.opener().open_path(installer.to_string_lossy(), None::<&str>) {
+                    let msg = format!("无法打开安装包：{e}");
+                    update::write_status(&from, &to, 100, msg.clone(), true, false);
+                    return Err(CoreError::new("update_failed", msg));
+                }
+                update::write_status(&from, &to, 100, "已打开安装包，请按提示完成安装", true, true);
             }
             Err(e) => {
                 sidecar::log::warn(&e);
+                update::write_status(&from, &to, 100, e.clone(), true, false);
                 return Err(CoreError::new("update_failed", e));
             }
         },
         "appimage" => {
             // Stop the core first so its executable can be replaced.
+            update::write_status(&from, &to, 60, "正在替换 AppImage…", false, true);
             let supervisor = core.inner().clone();
             let _ = tauri::async_runtime::spawn_blocking(move || supervisor.shutdown()).await;
             if let Err(e) = update::replace_appimage(&installer) {
                 sidecar::log::warn(&e);
+                update::write_status(&from, &to, 100, e.clone(), true, false);
                 return Err(CoreError::new("update_failed", e));
             }
+            update::write_status(&from, &to, 100, format!("已更新到 {}", to.trim_start_matches('v')), true, true);
             app.exit(0);
         }
         _ => {
             use tauri_plugin_opener::OpenerExt;
-            app.opener()
-                .open_path(installer.to_string_lossy(), None::<&str>)
-                .map_err(|e| CoreError::new("update_failed", format!("无法打开安装包：{e}")))?;
+            if let Err(e) = app.opener().open_path(installer.to_string_lossy(), None::<&str>) {
+                let msg = format!("无法打开安装包：{e}");
+                update::write_status(&from, &to, 100, msg.clone(), true, false);
+                return Err(CoreError::new("update_failed", msg));
+            }
+            update::write_status(&from, &to, 100, "已打开安装包，请按提示完成安装", true, true);
         }
     }
     Ok(kind)
@@ -210,7 +248,66 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
+#[tauri::command]
+fn hud_status(hud: State<'_, update::HudLaunchArgs>) -> update::HudStatus {
+    update::read_status(&hud.status_path, &hud.from, &hud.to)
+}
+
+#[tauri::command]
+fn hud_close(app: AppHandle) {
+    app.exit(0);
+}
+
+fn run_update_hud(hud: update::HudLaunchArgs, context: tauri::Context) {
+    let app = tauri::Builder::default()
+        .manage(hud)
+        .invoke_handler(tauri::generate_handler![hud_status, hud_close])
+        .setup(|app| {
+            #[cfg(target_os = "macos")]
+            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+
+            if let Some(main_win) = app.get_webview_window("main") {
+                let _ = main_win.destroy();
+            }
+
+            let _ = tauri::WebviewWindowBuilder::new(
+                app,
+                "update-hud",
+                tauri::WebviewUrl::App("index.html?updateHud=1".into()),
+            )
+            .title("正在更新 NyaTunnel")
+            .inner_size(396.0, 140.0)
+            .resizable(false)
+            .decorations(false)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .center()
+            .visible(true)
+            .shadow(true)
+            .build()?;
+
+            Ok(())
+        })
+        .build(context)
+        .expect("error while building NyaTunnel update HUD");
+
+    app.run(|_app, event| {
+        if let RunEvent::Exit = event {
+            update::cleanup_hud_self();
+        }
+    });
+}
+
 pub fn run() {
+    let context = tauri::generate_context!();
+    if let Some(hud) = update::parse_hud_args() {
+        run_update_hud(hud, context);
+        return;
+    }
+    if update::is_update_in_progress() {
+        eprintln!("[nyatunnel-gui] update in progress; exiting so the updater can launch the new version");
+        return;
+    }
     let supervisor = Core::new();
     let app = tauri::Builder::default()
         // Must be first: a second launch (e.g. a clicked nyatunnel:// link on Windows/Linux)
@@ -278,7 +375,7 @@ pub fn run() {
             tauri::async_runtime::spawn(supervisor.clone().supervise(handle));
             Ok(())
         })
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building NyaTunnel");
 
     app.run(|app, event| match event {

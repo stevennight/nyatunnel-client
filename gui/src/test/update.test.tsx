@@ -2,6 +2,7 @@ import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../App";
+import { UpdateHud } from "../pages/UpdateHud";
 import type { CoreState } from "../api";
 import { ToastProvider } from "../components/ui";
 import { enrolled } from "./fixtures";
@@ -110,5 +111,24 @@ describe("automatic updates", () => {
     start(enrolled(), "nsis", { current: "0.1.2", latest: "0.1.2", newer: false, url: "", lastAttempt: { from: "0.1.1", to: "0.1.2", ok: true, at } });
     expect(await screen.findByText("已自动更新到 0.1.2")).toBeInTheDocument();
     expect(localStorage.getItem("nyatunnel.updateResultSeen")).toBe(at);
+  });
+
+  it("renders update progress and error close button in the detached HUD", async () => {
+    mockCommands({
+      hud_status: {
+        from: "0.1.8",
+        to: "0.1.9",
+        progress: 100,
+        step: "更新失败，已恢复到 0.1.8",
+        done: true,
+        ok: false
+      },
+      hud_close: null
+    });
+    render(<UpdateHud />);
+    expect(await screen.findByText("0.1.8 → 0.1.9")).toBeInTheDocument();
+    expect(screen.getByText("更新失败，已恢复到 0.1.8")).toBeInTheDocument();
+    await userEvent.setup().click(screen.getByRole("button", { name: "关闭" }));
+    expect(calls.some((c) => c.cmd === "hud_close")).toBe(true);
   });
 });

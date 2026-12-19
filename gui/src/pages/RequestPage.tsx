@@ -1,15 +1,26 @@
 import { useState, type FormEvent } from "react";
-import { api, type TunnelRequestBody } from "../api";
+import { api, type LocalScheme, type TunnelRequestBody } from "../api";
 import { useNotify } from "../components/ui";
-import { errorMessage, isValidPort } from "../util";
+import { errorMessage, isLoopback, isValidPort } from "../util";
 
-const empty: TunnelRequestBody = { type: "https", subdomain: "", localIp: "127.0.0.1", localPort: 0, duration: "24h", reason: "" };
+const empty: TunnelRequestBody = {
+  type: "https",
+  subdomain: "",
+  localScheme: "http",
+  localIp: "127.0.0.1",
+  localPort: 0,
+  localHttpsPort: 0,
+  localPath: "",
+  duration: "24h",
+  reason: "",
+};
 
 /** Asks the administrator for a new tunnel; the client never creates one itself. */
 export function RequestPage(props: { canRequest: boolean; connected: boolean }) {
   const notify = useNotify();
   const [form, setForm] = useState<TunnelRequestBody>(empty);
   const [port, setPort] = useState("");
+  const [httpsPort, setHttpsPort] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [sent, setSent] = useState(0);
@@ -26,31 +37,60 @@ export function RequestPage(props: { canRequest: boolean; connected: boolean }) 
     );
   }
 
+  const isWeb = form.type === "https";
+  const scheme = (form.localScheme || "http") as LocalScheme;
   const set = <K extends keyof TunnelRequestBody>(k: K, v: TunnelRequestBody[K]) => setForm((f) => ({ ...f, [k]: v }));
 
   async function submit(e: FormEvent) {
     e.preventDefault();
     setError("");
-    const localPort = Number(port);
-    if (!form.localIp.trim()) return setError("请填写本地地址");
-    if (!port) return setError("请填写本地端口：本机上被转发的服务监听的端口（公网端口由服务器自动分配）");
-    if (!isValidPort(localPort)) return setError("本地端口应为 1–65535");
-    if (form.type === "https" && form.subdomain && !/^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(form.subdomain)) {
+    const localIp = form.localIp.trim();
+    const localPath = (form.localPath || "").trim();
+    if (!localIp) return setError(isWeb ? "请填写目标地址（IP 或域名）" : "请填写本地地址");
+
+    let localPort: number;
+    if (isWeb && !port.trim()) {
+      localPort = scheme === "https" ? 443 : 80;
+    } else {
+      if (!port.trim()) return setError("请填写本地端口：本机上被转发的服务监听的端口（公网端口由服务器自动分配）");
+      localPort = Number(port);
+      if (!isValidPort(localPort)) return setError("本地端口应为 1–65535");
+    }
+
+    let localHttpsPort = 0;
+    if (isWeb && scheme === "auto") {
+      if (httpsPort.trim()) {
+        localHttpsPort = Number(httpsPort);
+        if (!isValidPort(localHttpsPort)) return setError("HTTPS 端口应为 1–65535");
+      } else {
+        localHttpsPort = 443;
+      }
+    }
+
+    if (isWeb && localPath && !localPath.startsWith("/")) {
+      return setError("子路径必须以 / 开头");
+    }
+    if (isWeb && form.subdomain && !/^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(form.subdomain)) {
       return setError("子域只能包含小写字母、数字和连字符");
     }
+
     setBusy(true);
     try {
       await api.request({
         ...form,
-        subdomain: form.type === "https" ? form.subdomain : "",
-        localIp: form.localIp.trim(),
+        subdomain: isWeb ? form.subdomain : "",
+        localScheme: isWeb ? scheme : undefined,
+        localIp,
         localPort,
-        reason: form.reason.trim()
+        localHttpsPort: isWeb && scheme === "auto" ? localHttpsPort : undefined,
+        localPath: isWeb ? localPath : undefined,
+        reason: form.reason.trim(),
       });
       setSent((n) => n + 1);
       notify("申请已提交，等待管理员审批", "ok");
       setForm(empty);
       setPort("");
+      setHttpsPort("");
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -70,7 +110,7 @@ export function RequestPage(props: { canRequest: boolean; connected: boolean }) 
           <option value="tcpudp">TCP+UDP（同一端口）</option>
         </select>
       </div>
-      {form.type === "https" && (
+      {isWeb && (
         <div className="row">
           <label className="l" htmlFor="rq-sub">期望子域</label>
           <div className="inline">
@@ -80,15 +120,79 @@ export function RequestPage(props: { canRequest: boolean; connected: boolean }) 
           </div>
         </div>
       )}
+      {isWeb && (
+        <div className="row">
+          <label className="l" htmlFor="rq-scheme">上游协议</label>
+          <div className="inline">
+            <select
+              id="rq-scheme"
+              className="inp"
+              value={scheme}
+              onChange={(e) => set("localScheme", e.target.value as LocalScheme)}
+            >
+              <option value="http">HTTP</option>
+              <option value="https">HTTPS</option>
+              <option value="auto">协议透传（HTTP→HTTP / HTTPS→HTTPS）</option>
+            </select>
+          </div>
+        </div>
+      )}
       <div className="row">
-        <label className="l" htmlFor="rq-ip">本地地址</label>
-        <div className="inline">
-          <input id="rq-ip" className="inp mono" value={form.localIp} onChange={(e) => set("localIp", e.target.value)} />
-          <span>:</span>
-          <input className="inp mono" aria-label="本地端口" inputMode="numeric" placeholder="端口" value={port}
-            onChange={(e) => setPort(e.target.value.replace(/[^\d]/g, ""))} style={{ width: 90 }} />
+        <label className="l" htmlFor="rq-ip">{isWeb ? "目标地址" : "本地地址"}</label>
+        <div>
+          <div className="inline wrap">
+            <input
+              id="rq-ip"
+              className="inp mono"
+              value={form.localIp}
+              placeholder={isWeb ? "127.0.0.1 或 example.com" : "127.0.0.1"}
+              onChange={(e) => set("localIp", e.target.value)}
+            />
+            <span>{isWeb && scheme === "auto" ? "HTTP:" : ":"}</span>
+            <input
+              className="inp mono"
+              aria-label="本地端口"
+              inputMode="numeric"
+              placeholder={isWeb ? (scheme === "https" ? "443" : "80") : "端口"}
+              value={port}
+              onChange={(e) => setPort(e.target.value.replace(/[^\d]/g, ""))}
+              style={{ width: 90 }}
+            />
+            {isWeb && scheme === "auto" && (
+              <>
+                <span>HTTPS:</span>
+                <input
+                  className="inp mono"
+                  aria-label="HTTPS 端口"
+                  inputMode="numeric"
+                  placeholder="443"
+                  value={httpsPort}
+                  onChange={(e) => setHttpsPort(e.target.value.replace(/[^\d]/g, ""))}
+                  style={{ width: 90 }}
+                />
+              </>
+            )}
+          </div>
+          {isWeb && form.localIp.trim() && !isLoopback(form.localIp.trim()) && (
+            <div className="hint" style={{ marginTop: 4 }}>非本机回环地址需管理员在审批时取消“仅限本机回环”限制。</div>
+          )}
         </div>
       </div>
+      {isWeb && (
+        <div className="row">
+          <label className="l" htmlFor="rq-path">子路径</label>
+          <div className="inline">
+            <input
+              id="rq-path"
+              className="inp mono"
+              value={form.localPath || ""}
+              placeholder="/subpath（可选）"
+              onChange={(e) => set("localPath", e.target.value)}
+            />
+            <span className="hint">可选，访问入口时自动拼接此路径前缀</span>
+          </div>
+        </div>
+      )}
       <div className="row">
         <label className="l" htmlFor="rq-dur">需要多久</label>
         <select id="rq-dur" className="inp" value={form.duration}

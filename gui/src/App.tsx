@@ -108,7 +108,7 @@ export function App() {
       installing.current = true;
       setInstall({ version });
       try {
-        const kind = await api.installUpdate();
+        const kind = await api.installUpdate(version);
         // Windows and AppImage exit here and come back as the new version.
         if (kind === "dmg" || kind === "deb") {
           setInstall(null);

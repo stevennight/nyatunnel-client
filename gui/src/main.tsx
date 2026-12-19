@@ -1,6 +1,7 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "./App";
+import { UpdateHud } from "./pages/UpdateHud";
 import { ToastProvider } from "./components/ui";
 import "./styles.css";
 
@@ -19,10 +20,16 @@ if (!import.meta.env.DEV) {
   });
 }
 
+const isUpdateHud = new URLSearchParams(window.location.search).has("updateHud");
+
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
-    <ToastProvider>
-      <App />
-    </ToastProvider>
+    {isUpdateHud ? (
+      <UpdateHud />
+    ) : (
+      <ToastProvider>
+        <App />
+      </ToastProvider>
+    )}
   </StrictMode>
 );

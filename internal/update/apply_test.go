@@ -2,9 +2,12 @@ package update
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -141,5 +144,139 @@ func TestJobStartsTheClientEvenIfTheUpdaterPanics(t *testing.T) {
 	}
 	if f.calls[len(f.calls)-1] != "start" {
 		t.Fatalf("calls %v: the client must be started", f.calls)
+	}
+}
+
+func TestJobAcceptsNewVersionStartedDuringInstall(t *testing.T) {
+	f := newFake(t, true)
+	j := f.job("0.1.5")
+	// Simulate the new app starting right after files are swapped while Install is still doing
+	// post-install cleanup (e.g. detaching a DMG), so Start() exits via single-instance lock
+	// without rewriting running.json.
+	j.Install = func() error {
+		return f.step("install", func() {
+			f.installed = "0.1.5"
+			if err := WriteMarker(f.dir, Marker{Version: "v0.1.5", Started: time.Now(), Connected: true}); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(1100 * time.Millisecond)
+		})
+	}
+	j.Start = func() error {
+		return f.step("start", nil)
+	}
+	res := j.Run(context.Background())
+	if !res.OK || res.RolledBack {
+		t.Fatalf("expected update to succeed when new version started during install, got %+v", res)
+	}
+}
+
+func TestJobRestoresStateDatabaseOnRollback(t *testing.T) {
+	f := newFake(t, true)
+	dbPath := filepath.Join(f.dir, "nyatunnel.db")
+	if err := os.WriteFile(dbPath, []byte("schema-1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	j := f.job("0.1.5")
+	j.Start = func() error {
+		return f.step("start", func() {
+			if f.installed == "0.1.5" {
+				// Simulate new version migrating the DB to schema 2 and then failing to connect.
+				_ = os.WriteFile(dbPath, []byte("schema-2"), 0o600)
+				_ = os.WriteFile(dbPath+"-wal", []byte("wal-2"), 0o600)
+				_ = WriteMarker(f.dir, Marker{Version: "v0.1.5", Started: time.Now(), Connected: false})
+				return
+			}
+			// Restored old version requires schema-1.
+			got, err := os.ReadFile(dbPath)
+			if err != nil || string(got) != "schema-1" {
+				t.Errorf("restored db = %q (%v), want schema-1", got, err)
+				return
+			}
+			_ = WriteMarker(f.dir, Marker{Version: f.installed, Started: time.Now(), Connected: true})
+		})
+	}
+	res := j.Run(context.Background())
+	if res.OK || !res.RolledBack {
+		t.Fatalf("expected rollback, got %+v", res)
+	}
+	if got, err := os.ReadFile(dbPath); err != nil || string(got) != "schema-1" {
+		t.Fatalf("db after rollback = %q (%v), want schema-1", got, err)
+	}
+	if _, err := os.Stat(dbPath + "-wal"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected stale WAL to be removed, err = %v", err)
+	}
+	if _, err := os.Stat(dbPath + ".update-bak"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected backup file to be cleaned up, err = %v", err)
+	}
+}
+
+func TestJobHoldsUpdateLockDuringInstallAndClearsBeforeStart(t *testing.T) {
+	f := newFake(t, true)
+	lockPath := filepath.Join(f.dir, "updating.lock")
+	j := f.job("0.1.5")
+	j.LockPath = lockPath
+	origInstall := j.Install
+	j.Install = func() error {
+		if _, err := os.Stat(lockPath); err != nil {
+			t.Errorf("expected lock file during install: %v", err)
+		}
+		return origInstall()
+	}
+	origStart := j.Start
+	j.Start = func() error {
+		if _, err := os.Stat(lockPath); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("expected lock file to be cleared before start, err = %v", err)
+		}
+		return origStart()
+	}
+	res := j.Run(context.Background())
+	if !res.OK {
+		t.Fatalf("expected ok, got %+v", res)
+	}
+	if _, err := os.Stat(lockPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected lock file to be removed after run, err = %v", err)
+	}
+}
+
+func TestJobWritesProgressStatusOnSuccessAndRollback(t *testing.T) {
+	f := newFake(t, true)
+	statusPath := filepath.Join(f.dir, "update-status.json")
+	j := f.job("v0.1.5")
+	j.StatusPath = statusPath
+	res := j.Run(context.Background())
+	if !res.OK {
+		t.Fatalf("expected ok, got %+v", res)
+	}
+	b, err := os.ReadFile(statusPath)
+	if err != nil {
+		t.Fatalf("read status: %v", err)
+	}
+	var st ProgressStatus
+	if err := json.Unmarshal(b, &st); err != nil {
+		t.Fatalf("unmarshal status: %v", err)
+	}
+	if !st.Done || !st.OK || st.Progress != 100 || st.To != "0.1.5" {
+		t.Fatalf("unexpected success status: %+v", st)
+	}
+
+	f2 := newFake(t, true)
+	statusPath2 := filepath.Join(f2.dir, "update-status.json")
+	j2 := f2.job("broken")
+	j2.StatusPath = statusPath2
+	res2 := j2.Run(context.Background())
+	if res2.OK || !res2.RolledBack {
+		t.Fatalf("expected rollback, got %+v", res2)
+	}
+	b2, err := os.ReadFile(statusPath2)
+	if err != nil {
+		t.Fatalf("read status2: %v", err)
+	}
+	var st2 ProgressStatus
+	if err := json.Unmarshal(b2, &st2); err != nil {
+		t.Fatalf("unmarshal status2: %v", err)
+	}
+	if !st2.Done || st2.OK || !strings.Contains(st2.Step, "已恢复到 0.1.4") {
+		t.Fatalf("unexpected rollback status: %+v", st2)
 	}
 }

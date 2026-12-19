@@ -194,9 +194,9 @@ export const api = {
    * and with an AppImage the app is replaced and restarted, so this only returns on failure or
    * when the package was opened for the user (macOS dmg, Linux deb). Resolves to the kind.
    */
-  installUpdate: async () => {
+  installUpdate: async (targetVersion?: string) => {
     try {
-      return await invoke<string>("install_update");
+      return await invoke<string>("install_update", targetVersion ? { targetVersion } : undefined);
     } catch (e) {
       throw toCoreError(e);
     }

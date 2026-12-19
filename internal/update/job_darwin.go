@@ -26,8 +26,10 @@ func (u GUIUpdate) Run(ctx context.Context, log *slog.Logger) Result {
 	sidecarRel := filepath.Join("Contents", "MacOS", "nyatunnel")
 	infoPlist := filepath.Join(appBundle, "Contents", "Info.plist")
 	sidecarPath := filepath.Join(appBundle, sidecarRel)
+	statusPath := filepath.Join(UpdateDir(), "update-status.json")
 	if !strings.HasSuffix(appBundle, ".app") || !isFile(infoPlist) || !isFile(sidecarPath) {
 		res := Result{From: u.From, To: u.To, Error: "不是安装版的 NyaTunnel.app，未做任何改动：" + appBundle, At: time.Now()}
+		_ = WriteStatus(statusPath, ProgressStatus{From: strings.TrimPrefix(u.From, "v"), To: strings.TrimPrefix(u.To, "v"), Progress: 100, Step: res.Error, Done: true, OK: false})
 		log.Error("refusing to update", "appBundle", appBundle)
 		waitPID(u.WaitPID, 30*time.Second)
 		_ = launchAppBundle(appBundle)
@@ -37,7 +39,7 @@ func (u GUIUpdate) Run(ctx context.Context, log *slog.Logger) Result {
 
 	backup := filepath.Join(UpdateDir(), "backup.app")
 	j := &Job{
-		From: u.From, To: u.To, StateDir: u.StateDir, Log: log, HealthTimeout: u.HealthTimeout,
+		From: u.From, To: u.To, StateDir: u.StateDir, LockPath: filepath.Join(UpdateDir(), "updating.lock"), StatusPath: statusPath, Log: log, HealthTimeout: u.HealthTimeout,
 		Stop: func() error {
 			if !waitPID(u.WaitPID, 30*time.Second) {
 				log.Warn("the app did not exit in time; stopping it")
@@ -105,6 +107,10 @@ func replaceAppBundle(ctx context.Context, srcApp, dstApp string) error {
 			_ = os.RemoveAll(staged)
 			return fmt.Errorf("无法移走旧版本：%w", err)
 		}
+		// If the user manually reopened the old app while we were backing up or copying, stop it
+		// now that dstApp has been moved aside so it cannot hold the single-instance lock.
+		killUnder(dstApp)
+		killUnder(prev)
 	}
 	if err := os.Rename(staged, dstApp); err != nil {
 		_ = os.Rename(prev, dstApp)
@@ -130,7 +136,9 @@ func installFromDMG(ctx context.Context, dmgPath, dstApp, preferredApp, wantVers
 		return fmt.Errorf("挂载安装包失败：%v: %s", err, strings.TrimSpace(string(out)))
 	}
 	defer func() {
-		_ = exec.Command("hdiutil", "detach", "-force", mnt).Run()
+		dctx, dcancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer dcancel()
+		_ = exec.CommandContext(dctx, "hdiutil", "detach", "-force", mnt).Run()
 	}()
 
 	srcApp, err := findAppBundle(mnt, preferredApp)
