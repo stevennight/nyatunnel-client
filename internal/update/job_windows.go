@@ -144,7 +144,8 @@ func StartServiceUpdate(ctx context.Context, force bool) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("无法读取服务的版本：%w", err)
 	}
-	r, err := Latest(ctx)
+	ch := EffectiveChannel(service.SystemDir(), current)
+	r, err := LatestForChannel(ctx, ch)
 	if err != nil {
 		return "", err
 	}

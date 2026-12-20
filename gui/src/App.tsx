@@ -324,6 +324,10 @@ export function App() {
               coreStatus={coreStatus}
               update={update}
               onUpdate={setUpdate}
+              onChannelChanged={(ch) => {
+                setState((prev) => (prev ? { ...prev, updateChannel: ch } : prev));
+                if (!installing.current) setInstall(null);
+              }}
               install={install}
               onInstall={installUpdate}
               onLoggedOut={(st) => {

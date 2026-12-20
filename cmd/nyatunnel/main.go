@@ -60,7 +60,8 @@ const usage = `用法: nyatunnel <命令> [参数]
   service status             查看系统服务状态
   service auto-update on|off 系统服务是否自动安装新版本（默认开启，Windows / macOS）
   service update             立即把系统服务更新到最新版本（失败自动恢复，Windows / macOS）
-  update [--check]           检查并安装新版本（从 GitHub Releases 下载并校验 SHA256SUMS）
+  update [--check] [--channel stable|beta]
+                             检查并安装新版本（从 GitHub Releases 下载并校验 SHA256SUMS）
   version                    显示版本
 
 --service 操作系统服务使用的设备（需要管理员 / root）。
@@ -626,21 +627,45 @@ func cmdUpdate(args []string, stdout, stderr io.Writer) int {
 	if len(args) > 0 && args[0] == "apply" {
 		return cmdUpdateApply(args[1:], stderr)
 	}
-	checkOnly := len(args) > 0 && args[0] == "--check"
+	fs := flag.NewFlagSet("update", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	checkOnly := fs.Bool("check", false, "仅检查更新，不安装")
+	channelFlag := fs.String("channel", "", "更新通道（stable 或 beta；默认读取配置或根据当前版本自动选择）")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintln(stderr, "用法: nyatunnel update [--check] [--channel stable|beta]")
+		return 2
+	}
+	var ch update.Channel
+	if strings.TrimSpace(*channelFlag) != "" {
+		var err error
+		ch, err = update.ParseChannel(*channelFlag)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 2
+		}
+	} else if dir, err := identity.Dir(); err == nil {
+		ch = update.EffectiveChannel(dir, version.Version)
+	} else {
+		ch = update.DefaultChannelForVersion(version.Version)
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
-	r, err := update.Latest(ctx)
+	r, err := update.LatestForChannel(ctx, ch)
 	if err != nil {
 		fmt.Fprintln(stderr, "检查更新失败:", err)
 		return 1
 	}
 	current := strings.TrimPrefix(version.Version, "v")
 	if !update.Newer(r.Version, current) {
-		fmt.Fprintf(stdout, "已是最新版本（%s）。\n", current)
+		fmt.Fprintf(stdout, "已是最新版本（%s，通道：%s）。\n", current, ch)
 		return 0
 	}
-	fmt.Fprintf(stdout, "发现新版本 %s（当前 %s）：%s\n", r.Version, current, r.URL)
-	if checkOnly {
+	fmt.Fprintf(stdout, "发现新版本 %s（当前 %s，通道：%s）：%s\n", r.Version, current, ch, r.URL)
+	if *checkOnly {
 		return 0
 	}
 	exe, err := os.Executable()

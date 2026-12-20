@@ -1,6 +1,16 @@
 import { useEffect, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
-import { api, autoUpdateEnabled, RELEASES_URL, setAutoUpdateEnabled, type CoreState, type CoreStatus, type UpdateInfo } from "../api";
+import {
+  api,
+  autoUpdateEnabled,
+  defaultChannelForVersion,
+  RELEASES_URL,
+  setAutoUpdateEnabled,
+  type CoreState,
+  type CoreStatus,
+  type UpdateChannel,
+  type UpdateInfo
+} from "../api";
 import type { InstallState } from "../App";
 import { ConfirmDialog, copyText, useNotify } from "../components/ui";
 import { openExternal } from "../open";
@@ -10,7 +20,8 @@ export function SettingsPage(props: {
   state: CoreState;
   coreStatus: CoreStatus | null;
   update: UpdateInfo | null;
-  onUpdate: (u: UpdateInfo) => void;
+  onUpdate: (u: UpdateInfo | null) => void;
+  onChannelChanged: (ch: UpdateChannel) => void;
   install: InstallState | null;
   onInstall: (version: string) => void;
   onLoggedOut: (st: CoreState) => void;
@@ -22,8 +33,12 @@ export function SettingsPage(props: {
   const [confirmLogout, setConfirmLogout] = useState(false);
   const [busy, setBusy] = useState(false);
   const [checking, setChecking] = useState(false);
+  const [savingChannel, setSavingChannel] = useState(false);
   const [updateMsg, setUpdateMsg] = useState("");
   const [autoUpdate, setAutoUpdate] = useState(autoUpdateEnabled);
+
+  const channel: UpdateChannel =
+    state.updateChannel ?? props.update?.channel ?? defaultChannelForVersion(state.version || props.coreStatus?.version);
 
   useEffect(() => {
     getVersion().then(setGuiVersion, () => setGuiVersion(""));
@@ -49,6 +64,28 @@ export function SettingsPage(props: {
       setUpdateMsg(errorMessage(e));
     } finally {
       setChecking(false);
+    }
+  }
+
+  async function changeChannel(next: UpdateChannel) {
+    setSavingChannel(true);
+    setUpdateMsg("");
+    props.onUpdate(null);
+    try {
+      const res = await api.setUpdateChannel(next);
+      props.onChannelChanged(res.channel);
+      notify(`更新通道已切换为${res.channel === "beta" ? " Beta 版" : "稳定版"}`, "ok");
+      try {
+        const u = await api.checkUpdate(true);
+        props.onUpdate(u);
+        if (!u.newer) setUpdateMsg("已是最新版本");
+      } catch (e) {
+        setUpdateMsg(errorMessage(e));
+      }
+    } catch (e) {
+      notify(`无法切换更新通道：${errorMessage(e)}`, "bad");
+    } finally {
+      setSavingChannel(false);
     }
   }
 
@@ -116,6 +153,23 @@ export function SettingsPage(props: {
         <div className="hint" style={{ marginBottom: 10 }}>
           每 6 小时检查一次。安装包会先核对发布页的 SHA256 校验和；Windows 和 macOS 上会在后台静默安装并自动重启，隧道会短暂断开。新版本没有启动或没能重新连上服务器时，会自动恢复旧版本。
         </div>
+        <div className="inline wrap" style={{ marginBottom: 6 }}>
+          <label htmlFor="update-channel" style={{ fontSize: 13 }}>更新通道</label>
+          <select
+            id="update-channel"
+            className="inp"
+            style={{ width: "auto" }}
+            value={channel}
+            disabled={savingChannel || checking}
+            onChange={(e) => changeChannel(e.target.value as UpdateChannel)}
+          >
+            <option value="stable">稳定版</option>
+            <option value="beta">Beta 版</option>
+          </select>
+        </div>
+        <div className="hint" style={{ marginBottom: 10 }}>
+          稳定版仅接收正式发布的版本；Beta 版会提前接收包含预发布测试版在内的新版本。从 Beta 版切回稳定版不会降级，待更高版本的稳定版发布后自动切换。
+        </div>
       </div>
       <div className="fs">
         <h4>关于</h4>
@@ -126,7 +180,11 @@ export function SettingsPage(props: {
         </div>
         {props.update?.newer && (
           <div className="infobox inline wrap" data-testid="update-available">
-            <span className="spacer">发现新版本 <b>{props.update.latest.replace(/^v/, "")}</b>（当前 {props.update.current.replace(/^v/, "")}）</span>
+            <span className="spacer">
+              发现新版本 <b>{props.update.latest.replace(/^v/, "")}</b>
+              {/-/.test(props.update.latest) && <> <span className="tag warn">Beta</span></>}
+              （当前 {props.update.current.replace(/^v/, "")}）
+            </span>
             <button className="btn p sm" disabled={!!props.install && !props.install.error}
               onClick={() => props.onInstall(props.update?.latest ?? "")}>
               {props.install && !props.install.error ? "正在更新…" : "立即更新"}
@@ -137,7 +195,7 @@ export function SettingsPage(props: {
           </div>
         )}
         <div className="inline wrap" style={{ marginBottom: 10 }}>
-          <button className="btn sm" onClick={checkUpdate} disabled={checking}>{checking ? "正在检查…" : "检查更新"}</button>
+          <button className="btn sm" onClick={checkUpdate} disabled={checking || savingChannel}>{checking || savingChannel ? "正在检查…" : "检查更新"}</button>
           {updateMsg && <span className="hint">{updateMsg}</span>}
           <span className="spacer" />
           <button className="btn sm" onClick={() => api.quit()}>退出 NyaTunnel</button>

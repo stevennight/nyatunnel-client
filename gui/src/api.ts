@@ -15,6 +15,13 @@ export interface Display {
 
 export type TunnelType = "https" | "tcp" | "udp" | "tcpudp";
 export type LocalScheme = "http" | "https" | "auto";
+export type UpdateChannel = "stable" | "beta";
+
+/** Smart default when no channel has been explicitly persisted yet: prerelease builds default to beta. */
+export function defaultChannelForVersion(version?: string | null): UpdateChannel {
+  const v = (version ?? "").trim().replace(/^v/, "");
+  return /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)-[0-9A-Za-z.-]+/.test(v) ? "beta" : "stable";
+}
 
 export interface Tunnel {
   id: string;
@@ -67,6 +74,7 @@ export interface CoreState {
   confirmed: Record<string, boolean>;
   canRequest: boolean;
   configRev: number;
+  updateChannel?: UpdateChannel;
   service?: ServiceState | null;
 }
 
@@ -112,6 +120,7 @@ export interface UpdateInfo {
   latest: string;
   newer: boolean;
   url: string;
+  channel?: UpdateChannel;
   /** Outcome of the last unattended install (written by the updater). */
   lastAttempt?: UpdateAttempt | null;
 }
@@ -189,6 +198,8 @@ export const api = {
   unconfirmTunnel: (id: string) => core<CoreState>("POST", `/v1/tunnels/${encodeURIComponent(id)}/unconfirm`),
   request: (body: TunnelRequestBody) => core<{ ok: boolean }>("POST", "/v1/requests", body),
   checkUpdate: (force = false) => core<UpdateInfo>("GET", force ? "/v1/update?force=1" : "/v1/update"),
+  setUpdateChannel: (channel: UpdateChannel) =>
+    core<{ channel: UpdateChannel }>("POST", "/v1/update/channel", { channel }),
   /**
    * Downloads the latest release's installer (verified by the core) and installs it. On Windows
    * and with an AppImage the app is replaced and restarted, so this only returns on failure or

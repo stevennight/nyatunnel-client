@@ -133,6 +133,23 @@ func (d *Daemon) Handler(token string, shutdown func()) http.Handler {
 		}
 		writeJSON(w, 200, map[string]bool{"ok": true})
 	})
+	mux.HandleFunc("GET /v1/update/channel", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, map[string]any{"channel": d.UpdateChannel()})
+	})
+	mux.HandleFunc("POST /v1/update/channel", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Channel string `json:"channel"`
+		}
+		if !decode(w, r, &body) {
+			return
+		}
+		ch, err := d.SetUpdateChannel(body.Channel)
+		if err != nil {
+			fail(w, 400, "invalid_channel", err.Error())
+			return
+		}
+		writeJSON(w, 200, map[string]any{"channel": ch})
+	})
 	mux.HandleFunc("GET /v1/update", func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 		defer cancel()

@@ -133,9 +133,10 @@ type State struct {
 	Tunnels      []tunnelproto.Tunnel `json:"tunnels"`
 	TunnelErrors map[string]string    `json:"tunnelErrors"`
 	// Confirmed says per tunnel id whether the user confirmed its current local target here.
-	Confirmed  map[string]bool `json:"confirmed"`
-	CanRequest bool            `json:"canRequest"`
-	ConfigRev  int64           `json:"configRev"`
+	Confirmed     map[string]bool `json:"confirmed"`
+	CanRequest    bool            `json:"canRequest"`
+	ConfigRev     int64           `json:"configRev"`
+	UpdateChannel update.Channel  `json:"updateChannel"`
 	// Service is set when a system service runs a device on this machine.
 	Service *ServiceState `json:"service,omitempty"`
 }
@@ -167,7 +168,7 @@ func (d *Daemon) State() State {
 	d.mu.Lock()
 	id, a, notice := d.id, d.agent, d.notice
 	d.mu.Unlock()
-	st := State{Version: d.Version, ConfigDir: d.Dir, Notice: notice, Tunnels: []tunnelproto.Tunnel{}, TunnelErrors: map[string]string{}, Confirmed: map[string]bool{}}
+	st := State{Version: d.Version, ConfigDir: d.Dir, Notice: notice, UpdateChannel: d.UpdateChannel(), Tunnels: []tunnelproto.Tunnel{}, TunnelErrors: map[string]string{}, Confirmed: map[string]bool{}}
 	if info, err := service.ReadInfo(); err == nil {
 		ss, _ := service.QueryStatus()
 		st.Service = &ServiceState{Running: ss.Running, Server: info.Server, DeviceID: info.DeviceID, DeviceName: info.DeviceName, Detail: ss.Detail, SharesCore: serviceSharesCore(info)}
@@ -336,32 +337,60 @@ func (d *Daemon) Request(ctx context.Context, r tunnelproto.TunnelRequest) error
 // UpdateInfo tells the GUI whether a newer release exists (the GUI opens the release page; its
 // installer updates the bundled core too).
 type UpdateInfo struct {
-	Current string `json:"current"`
-	Latest  string `json:"latest"`
-	Newer   bool   `json:"newer"`
-	URL     string `json:"url"`
+	Current string         `json:"current"`
+	Latest  string         `json:"latest"`
+	Newer   bool           `json:"newer"`
+	URL     string         `json:"url"`
+	Channel update.Channel `json:"channel"`
 	// LastAttempt is the outcome of the last automatic install (nil when there was none).
 	LastAttempt *update.Result `json:"lastAttempt,omitempty"`
 }
 
+// UpdateChannel returns the effective update channel (persisted choice, or smart default from
+// the current version when unset).
+func (d *Daemon) UpdateChannel() update.Channel {
+	return update.EffectiveChannel(d.Dir, d.Version)
+}
+
+// SetUpdateChannel persists an explicit update channel and clears any cached update check.
+func (d *Daemon) SetUpdateChannel(raw string) (update.Channel, error) {
+	ch, err := update.ParseChannel(raw)
+	if err != nil {
+		return "", err
+	}
+	if err := update.WriteChannel(d.Dir, ch); err != nil {
+		return "", err
+	}
+	d.mu.Lock()
+	d.update, d.updateAt = nil, time.Time{}
+	d.mu.Unlock()
+	if d.Log != nil {
+		d.Log.Info("update channel changed", "channel", ch)
+	}
+	return ch, nil
+}
+
 // CheckUpdate asks GitHub at most every six hours unless forced.
 func (d *Daemon) CheckUpdate(ctx context.Context, force bool) (*UpdateInfo, error) {
+	ch := d.UpdateChannel()
 	d.mu.Lock()
 	cached, at := d.update, d.updateAt
 	d.mu.Unlock()
-	if cached != nil && !force && time.Since(at) < 6*time.Hour {
+	if cached != nil && cached.Channel == ch && !force && time.Since(at) < 6*time.Hour {
 		c := *cached
 		c.LastAttempt = d.lastAttempt()
 		return &c, nil
 	}
-	r, err := update.Latest(ctx)
+	r, err := update.LatestForChannel(ctx, ch)
 	if err != nil {
 		return nil, err
 	}
 	current := strings.TrimPrefix(d.Version, "v")
-	info := &UpdateInfo{Current: current, Latest: r.Version, Newer: update.Newer(r.Version, current), URL: r.URL}
+	info := &UpdateInfo{Current: current, Latest: r.Version, Newer: update.Newer(r.Version, current), URL: r.URL, Channel: ch}
 	d.mu.Lock()
-	d.update, d.updateAt = info, time.Now()
+	if d.UpdateChannel() == ch {
+		d.update, d.updateAt = info, time.Now()
+	}
 	d.mu.Unlock()
 	c := *info
 	c.LastAttempt = d.lastAttempt()
@@ -385,7 +414,8 @@ type DownloadedUpdate struct {
 
 // DownloadUpdate fetches the latest release's installer for this platform when it is newer.
 func (d *Daemon) DownloadUpdate(ctx context.Context, appImage bool) (*DownloadedUpdate, error) {
-	r, err := update.Latest(ctx)
+	ch := d.UpdateChannel()
+	r, err := update.LatestForChannel(ctx, ch)
 	if err != nil {
 		return nil, err
 	}
@@ -399,7 +429,7 @@ func (d *Daemon) DownloadUpdate(ctx context.Context, appImage bool) (*Downloaded
 	if err != nil {
 		return nil, err
 	}
-	d.Log.Info("update downloaded", "version", r.Version, "path", path)
+	d.Log.Info("update downloaded", "version", r.Version, "channel", ch, "path", path)
 	return &DownloadedUpdate{Version: r.Version, Path: path, Kind: kind}, nil
 }
 

@@ -27,11 +27,103 @@ import (
 // Repo is where releases are published.
 const Repo = "stevennight/nyatunnel-client"
 
-// Release is the latest stable release.
+// Channel selects which GitHub releases are considered when checking for updates.
+type Channel string
+
+const (
+	ChannelStable Channel = "stable"
+	ChannelBeta   Channel = "beta"
+)
+
+// ParseChannel validates and normalizes an update channel name ("stable" or "beta").
+func ParseChannel(s string) (Channel, error) {
+	switch Channel(strings.ToLower(strings.TrimSpace(s))) {
+	case ChannelStable:
+		return ChannelStable, nil
+	case ChannelBeta:
+		return ChannelBeta, nil
+	default:
+		return "", fmt.Errorf("无效的更新通道 %q（可选 stable 或 beta）", s)
+	}
+}
+
+// DefaultChannelForVersion picks the smart default channel when the user has not explicitly set
+// one: prerelease builds default to beta, stable builds (and unknown versions) default to stable.
+func DefaultChannelForVersion(v string) Channel {
+	if sv, ok := parseSemver(v); ok && len(sv.pre) > 0 {
+		return ChannelBeta
+	}
+	return ChannelStable
+}
+
+type channelConfig struct {
+	Channel Channel `json:"channel"`
+}
+
+func channelPath(dir string) string { return filepath.Join(dir, "update-channel.json") }
+
+// ReadChannel loads the explicitly persisted update channel from dir. When no channel has been
+// saved yet, ok is false and err is nil.
+func ReadChannel(dir string) (ch Channel, ok bool, err error) {
+	if dir == "" {
+		return "", false, nil
+	}
+	b, err := os.ReadFile(channelPath(dir))
+	if errors.Is(err, os.ErrNotExist) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	var cfg channelConfig
+	if err := json.Unmarshal(b, &cfg); err != nil {
+		return "", false, err
+	}
+	parsed, err := ParseChannel(string(cfg.Channel))
+	if err != nil {
+		return "", false, err
+	}
+	return parsed, true, nil
+}
+
+// WriteChannel persists the user's explicit update channel choice in dir.
+func WriteChannel(dir string, ch Channel) error {
+	parsed, err := ParseChannel(string(ch))
+	if err != nil {
+		return err
+	}
+	if dir == "" {
+		return errors.New("config directory is empty")
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	b, err := json.MarshalIndent(channelConfig{Channel: parsed}, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := channelPath(dir) + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, channelPath(dir))
+}
+
+// EffectiveChannel returns the explicitly configured channel in dir, or the smart default derived
+// from currentVersion when none has been configured yet.
+func EffectiveChannel(dir, currentVersion string) Channel {
+	if ch, ok, err := ReadChannel(dir); err == nil && ok {
+		return ch
+	}
+	return DefaultChannelForVersion(currentVersion)
+}
+
+// Release is a GitHub release matching a channel.
 type Release struct {
-	Version string `json:"version"` // without "v"
-	URL     string `json:"url"`     // release page
-	assets  map[string]string
+	Version    string `json:"version"` // without "v"
+	URL        string `json:"url"`     // release page
+	Prerelease bool   `json:"prerelease,omitempty"`
+	assets     map[string]string
 }
 
 // AssetURL returns the download URL of a named asset.
@@ -45,9 +137,62 @@ var client = &http.Client{Timeout: 5 * time.Minute}
 // APIBase can be replaced in tests.
 var APIBase = "https://api.github.com"
 
+type githubRelease struct {
+	TagName    string `json:"tag_name"`
+	HTMLURL    string `json:"html_url"`
+	Draft      bool   `json:"draft"`
+	Prerelease bool   `json:"prerelease"`
+	Assets     []struct {
+		Name string `json:"name"`
+		URL  string `json:"browser_download_url"`
+	} `json:"assets"`
+}
+
+func (g githubRelease) toRelease(sv semver) *Release {
+	r := &Release{
+		Version:    strings.TrimPrefix(strings.TrimSpace(g.TagName), "v"),
+		URL:        g.HTMLURL,
+		Prerelease: g.Prerelease || len(sv.pre) > 0,
+		assets:     map[string]string{},
+	}
+	for _, a := range g.Assets {
+		r.assets[a.Name] = a.URL
+	}
+	return r
+}
+
 // Latest fetches the latest stable release.
 func Latest(ctx context.Context) (*Release, error) {
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, APIBase+"/repos/"+Repo+"/releases/latest", nil)
+	return LatestForChannel(ctx, ChannelStable)
+}
+
+// LatestForChannel fetches the latest release eligible for ch.
+// On ChannelStable, only non-draft, non-prerelease releases with a stable SemVer tag are accepted.
+// On ChannelBeta, all non-draft releases with valid SemVer tags (vX.Y.Z or vX.Y.Z-pre) are
+// considered and the highest SemVer release is returned.
+func LatestForChannel(ctx context.Context, ch Channel) (*Release, error) {
+	if ch == "" {
+		ch = ChannelStable
+	}
+	parsedCh, err := ParseChannel(string(ch))
+	if err != nil {
+		return nil, err
+	}
+	switch parsedCh {
+	case ChannelStable:
+		return latestStable(ctx)
+	case ChannelBeta:
+		return latestBeta(ctx)
+	default:
+		return nil, fmt.Errorf("unsupported channel %q", parsedCh)
+	}
+}
+
+func latestStable(ctx context.Context) (*Release, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, APIBase+"/repos/"+Repo+"/releases/latest", nil)
+	if err != nil {
+		return nil, err
+	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	resp, err := client.Do(req)
 	if err != nil {
@@ -57,47 +202,220 @@ func Latest(ctx context.Context) (*Release, error) {
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("GitHub answered %s", resp.Status)
 	}
-	var body struct {
-		TagName string `json:"tag_name"`
-		HTMLURL string `json:"html_url"`
-		Assets  []struct {
-			Name string `json:"name"`
-			URL  string `json:"browser_download_url"`
-		} `json:"assets"`
-	}
+	var body githubRelease
 	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
 		return nil, err
 	}
-	r := &Release{Version: strings.TrimPrefix(body.TagName, "v"), URL: body.HTMLURL, assets: map[string]string{}}
-	for _, a := range body.Assets {
-		r.assets[a.Name] = a.URL
+	sv, ok := parseSemver(body.TagName)
+	if body.Draft || body.Prerelease || !ok || len(sv.pre) > 0 {
+		return nil, errors.New("no stable release found")
 	}
-	return r, nil
+	return body.toRelease(sv), nil
 }
 
-// Newer reports whether version a is newer than b (MAJOR.MINOR.PATCH, suffixes ignored).
+func latestBeta(ctx context.Context) (*Release, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, APIBase+"/repos/"+Repo+"/releases?per_page=30", nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("GitHub answered %s", resp.Status)
+	}
+	var list []githubRelease
+	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
+		return nil, err
+	}
+	var best *githubRelease
+	var bestSV semver
+	var bestVer string
+	for i := range list {
+		item := &list[i]
+		if item.Draft {
+			continue
+		}
+		tag := strings.TrimSpace(item.TagName)
+		if !strings.HasPrefix(tag, "v") {
+			continue
+		}
+		sv, ok := parseSemver(tag)
+		if !ok {
+			continue
+		}
+		ver := strings.TrimPrefix(tag, "v")
+		if best == nil || Newer(ver, bestVer) {
+			best = item
+			bestSV = sv
+			bestVer = ver
+		}
+	}
+	if best == nil {
+		return nil, errors.New("no release found")
+	}
+	return best.toRelease(bestSV), nil
+}
+
+// Newer reports whether SemVer version a has higher precedence than b (SemVer 2.0.0, including
+// prerelease identifiers). Invalid versions are never considered newer.
 func Newer(a, b string) bool {
-	pa, pb := parse(a), parse(b)
-	for i := range pa {
-		if pa[i] != pb[i] {
-			return pa[i] > pb[i]
-		}
+	sa, okA := parseSemver(a)
+	if !okA {
+		return false
 	}
-	return false
+	sb, okB := parseSemver(b)
+	if !okB {
+		return true
+	}
+	return compareSemver(sa, sb) > 0
 }
 
-func parse(v string) [3]int {
-	v = strings.TrimPrefix(strings.TrimSpace(v), "v")
-	v, _, _ = strings.Cut(v, "-")
-	var out [3]int
-	for i, p := range strings.SplitN(v, ".", 3) {
-		n, err := strconv.Atoi(p)
-		if err != nil {
-			return [3]int{}
-		}
-		out[i] = n
+type semver struct {
+	core [3]int
+	pre  []string
+}
+
+func parseSemver(v string) (semver, bool) {
+	v = strings.TrimSpace(v)
+	v = strings.TrimPrefix(v, "v")
+	if v == "" {
+		return semver{}, false
 	}
-	return out
+	// Strip optional build metadata (+...), validating it is non-empty when present.
+	if base, build, hasBuild := strings.Cut(v, "+"); hasBuild {
+		if build == "" {
+			return semver{}, false
+		}
+		v = base
+	}
+	coreStr, preStr, hasPre := strings.Cut(v, "-")
+	parts := strings.Split(coreStr, ".")
+	if len(parts) != 3 {
+		return semver{}, false
+	}
+	var sv semver
+	for i, p := range parts {
+		if !isNumericIdent(p) {
+			return semver{}, false
+		}
+		n, err := strconv.Atoi(p)
+		if err != nil || n < 0 {
+			return semver{}, false
+		}
+		sv.core[i] = n
+	}
+	if hasPre {
+		if preStr == "" {
+			return semver{}, false
+		}
+		ids := strings.Split(preStr, ".")
+		for _, id := range ids {
+			if id == "" || !isValidPreIdent(id) {
+				return semver{}, false
+			}
+			// Per SemVer 2.0.0 §9, numeric prerelease identifiers must not have leading zeros.
+			if isAllDigits(id) && len(id) > 1 && id[0] == '0' {
+				return semver{}, false
+			}
+		}
+		sv.pre = ids
+	}
+	return sv, true
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isNumericIdent(s string) bool {
+	if !isAllDigits(s) {
+		return false
+	}
+	return len(s) == 1 || s[0] != '0'
+}
+
+func isValidPreIdent(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func compareSemver(a, b semver) int {
+	for i := range a.core {
+		if a.core[i] != b.core[i] {
+			if a.core[i] > b.core[i] {
+				return 1
+			}
+			return -1
+		}
+	}
+	// Release without prerelease has higher precedence than one with prerelease.
+	if len(a.pre) == 0 && len(b.pre) == 0 {
+		return 0
+	}
+	if len(a.pre) == 0 {
+		return 1
+	}
+	if len(b.pre) == 0 {
+		return -1
+	}
+	n := len(a.pre)
+	if len(b.pre) < n {
+		n = len(b.pre)
+	}
+	for i := 0; i < n; i++ {
+		ai, bi := a.pre[i], b.pre[i]
+		if ai == bi {
+			continue
+		}
+		aNum, bNum := isAllDigits(ai), isAllDigits(bi)
+		switch {
+		case aNum && bNum:
+			if len(ai) != len(bi) {
+				if len(ai) > len(bi) {
+					return 1
+				}
+				return -1
+			}
+			if ai > bi {
+				return 1
+			}
+			return -1
+		case aNum && !bNum:
+			// Numeric identifiers always have lower precedence than non-numeric identifiers.
+			return -1
+		case !aNum && bNum:
+			return 1
+		default:
+			if ai > bi {
+				return 1
+			}
+			return -1
+		}
+	}
+	if len(a.pre) > len(b.pre) {
+		return 1
+	}
+	if len(a.pre) < len(b.pre) {
+		return -1
+	}
+	return 0
 }
 
 // CLIAsset is the archive name of this platform's CLI for a version.

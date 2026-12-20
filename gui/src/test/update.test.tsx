@@ -6,7 +6,7 @@ import { UpdateHud } from "../pages/UpdateHud";
 import type { CoreState } from "../api";
 import { ToastProvider } from "../components/ui";
 import { enrolled } from "./fixtures";
-import { calls, mockCommands } from "./tauri";
+import { coreCalls, calls, mockCommands } from "./tauri";
 
 const newer = {
   current: "0.1.1",
@@ -130,5 +130,75 @@ describe("automatic updates", () => {
     expect(screen.getByText("更新失败，已恢复到 0.1.8")).toBeInTheDocument();
     await userEvent.setup().click(screen.getByRole("button", { name: "关闭" }));
     expect(calls.some((c) => c.cmd === "hud_close")).toBe(true);
+  });
+
+  it("switches update channel, persists it via daemon API, and refreshes update status", async () => {
+    localStorage.setItem("nyatunnel.autoUpdate", "off");
+    let currentChannel: "stable" | "beta" = "stable";
+    mockCommands({
+      core_status: { state: "running", version: "v0.1.10", restarts: 0 },
+      take_pending_links: [],
+      "GET /v1/state": () => enrolled({ version: "v0.1.10", updateChannel: currentChannel }),
+      "GET /v1/logs": { lines: [] },
+      "GET /v1/update": () =>
+        currentChannel === "beta"
+          ? {
+              current: "0.1.10",
+              latest: "0.1.11-beta.2",
+              newer: true,
+              channel: "beta",
+              url: "https://github.com/stevennight/nyatunnel-client/releases/tag/v0.1.11-beta.2"
+            }
+          : {
+              current: "0.1.10",
+              latest: "0.1.10",
+              newer: false,
+              channel: "stable",
+              url: "https://github.com/stevennight/nyatunnel-client/releases/tag/v0.1.10"
+            },
+      "POST /v1/update/channel": (args: Record<string, unknown>) => {
+        const body = args.body as { channel: "stable" | "beta" };
+        currentChannel = body.channel;
+        return { channel: currentChannel };
+      },
+      autostart_status: false,
+      install_update: "nsis"
+    });
+    render(
+      <ToastProvider>
+        <App />
+      </ToastProvider>
+    );
+
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "设置" }));
+    const select = screen.getByLabelText("更新通道") as HTMLSelectElement;
+    expect(select.value).toBe("stable");
+    expect(screen.queryByTestId("update-available")).toBeNull();
+
+    // Switch to beta -> saves channel and refreshes update check, showing the beta release.
+    await user.selectOptions(select, "beta");
+    expect(await screen.findByTestId("update-available")).toHaveTextContent("发现新版本 0.1.11-beta.2");
+    expect(select.value).toBe("beta");
+    expect(coreCalls().some((c) => c.key === "POST /v1/update/channel" && (c.body as { channel?: string })?.channel === "beta")).toBe(true);
+
+    // Switch back to stable -> clears beta update and reports up-to-date.
+    await user.selectOptions(select, "stable");
+    await waitFor(() => expect(screen.queryByTestId("update-available")).toBeNull());
+    expect(await screen.findByText("已是最新版本")).toBeInTheDocument();
+    expect(select.value).toBe("stable");
+  });
+
+  it("defaults the update channel selector to beta on prerelease builds when unset", async () => {
+    localStorage.setItem("nyatunnel.autoUpdate", "off");
+    start(enrolled({ version: "v0.1.11-beta.1" }), "nsis", {
+      current: "0.1.11-beta.1",
+      latest: "0.1.11-beta.1",
+      newer: false,
+      url: ""
+    });
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "设置" }));
+    expect((screen.getByLabelText("更新通道") as HTMLSelectElement).value).toBe("beta");
   });
 });
