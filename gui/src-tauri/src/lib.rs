@@ -56,11 +56,21 @@ fn queue_links(app: &AppHandle, urls: Vec<String>) {
 }
 
 fn show_main(app: &AppHandle) {
+    #[cfg(target_os = "macos")]
+    let _ = app.set_activation_policy(tauri::ActivationPolicy::Regular);
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.show();
         let _ = w.unminimize();
         let _ = w.set_focus();
     }
+}
+
+fn hide_main(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.hide();
+    }
+    #[cfg(target_os = "macos")]
+    let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 }
 
 #[tauri::command]
@@ -343,7 +353,7 @@ pub fn run() {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 if window.label() == "main" {
                     api.prevent_close();
-                    let _ = window.hide();
+                    hide_main(window.app_handle());
                 }
             }
         })
@@ -370,6 +380,17 @@ pub fn run() {
             let autostarted = std::env::args().any(|a| a == AUTOSTART_ARG);
             if !autostarted {
                 show_main(&handle);
+            } else {
+                #[cfg(target_os = "macos")]
+                {
+                    let main_visible = app
+                        .get_webview_window("main")
+                        .and_then(|w| w.is_visible().ok())
+                        .unwrap_or(false);
+                    if !main_visible {
+                        app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+                    }
+                }
             }
 
             tauri::async_runtime::spawn(supervisor.clone().supervise(handle));
